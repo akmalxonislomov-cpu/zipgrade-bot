@@ -21,6 +21,11 @@ SECRET = hashlib.sha256(TOKEN.encode()).hexdigest()[:32]
 HOOK_PATH = f"/hook/{SECRET}"
 
 app = Flask(__name__)
+
+@app.route("/ping")
+def ping():
+    return "ok"
+    
 _loop = asyncio.new_event_loop()
 asyncio.set_event_loop(_loop)
 _tg = None
