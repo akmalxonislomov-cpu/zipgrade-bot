@@ -36,6 +36,7 @@ def tg():
     if _tg is None:
         a = bot.build_app(proxy=PROXY)
         _loop.run_until_complete(a.initialize())
+        _loop.run_until_complete(bot.set_menu(a))
         _tg = a
     return _tg
 
