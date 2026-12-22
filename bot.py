@@ -105,8 +105,11 @@ def make_png(st):
     return render_png(st["students"], group, "результаты теста", sub, st["max"], st["red"], GREEN)
 
 
-async def send_result(msg, st, caption=None):
-    await msg.reply_photo(photo=make_png(st), caption=caption)
+async def send_result(msg, st, note=None):
+    """Rasm doim yozuvsiz ketadi (ota-onalarga uzatish uchun); izoh alohida xabar bo'ladi."""
+    if note:
+        await msg.reply_text(note)
+    await msg.reply_photo(photo=make_png(st))
 
 
 # ---------- /start, /guruhlar ----------
@@ -281,7 +284,7 @@ async def finish(msg, ctx, title):
     queue = ctx.chat_data.get("queue", [])
     if queue:
         queue.pop(0)
-    await send_result(msg, st, caption=f"{gid}-guruh · qizil: {st['red']}% va past")
+    await send_result(msg, st)
     if queue:
         await ask_group(msg, ctx)
     elif not ctx.chat_data.get("hinted"):
@@ -445,7 +448,7 @@ async def sum_finish(msg, ctx, q=None):
     ctx.chat_data.pop("sum", None)
     if q:
         await q.edit_message_reply_markup(None)
-    await send_result(msg, st, caption=f"📊 {gid}-guruh · {len(tests)} ta test · qizil: {st['red']}% va past")
+    await send_result(msg, st)
     miss = [p["name"] for p in students if None in p["cells"]]
     if miss:
         shown = "\n".join(f"• {n}" for n in miss[:30])
@@ -596,7 +599,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     results = ctx.chat_data.get("results", {})
     if m and m.group(1) in results and ("guruh" in text.lower()):
         ctx.chat_data["active"] = m.group(1)
-        await send_result(msg, results[m.group(1)], caption=f"{m.group(1)}-guruh tanlandi")
+        await send_result(msg, results[m.group(1)], note=f"{m.group(1)}-guruh tanlandi")
         return
 
     st = active(ctx)
@@ -620,7 +623,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         results[ctx.chat_data["active"]] = prev
         if prev.get("hkey") in ctx.chat_data.get("history", {}):
             ctx.chat_data["history"][prev["hkey"]] = prev
-        await send_result(msg, prev, caption="↩️ Oxirgi o‘zgarish bekor qilindi")
+        await send_result(msg, prev, note="↩️ Oxirgi o‘zgarish bekor qilindi")
         return
 
     if st.get("kind") == "sum" and cmd[0] in ("delta", "set", "add"):
@@ -651,7 +654,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         target["topic"] = target["title"]  # endi rasmda ham ko'rinadi
     target["undo"].append(snapshot)
     del target["undo"][:-20]
-    await send_result(msg, target, caption=f"✏️ {note} · {target['gid']}-guruh")
+    await send_result(msg, target, note=f"✏️ {note} · {target['gid']}-guruh")
 
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
