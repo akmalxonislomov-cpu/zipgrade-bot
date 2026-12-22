@@ -1,6 +1,6 @@
 """ZipGrade natijalari uchun Telegram bot.
 
-CSV yuborasiz -> bot guruh va sarlavhani so'raydi -> ota-onalar uchun rasm chiqaradi.
+CSV yuborasiz -> bot ota-onalar uchun rasm chiqaradi (bir nechta guruh bo'lsa, qaysi biri kerakligini so'raydi).
 Keyin oddiy matn bilan tuzatish mumkin: 'Tursunov -3', 'Murodjon tepaga', 'qizil 49'.
 """
 import asyncio
@@ -8,6 +8,7 @@ import copy
 import logging
 import os
 import re
+import time
 
 from telegram import InlineKeyboardButton as Btn
 from telegram import InlineKeyboardMarkup as Kb
@@ -16,13 +17,13 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, Con
                           MessageHandler, PicklePersistence, filters)
 
 import edits
-from render import render_png
-from zipgrade import paragraphs, parse_export
+from jamla import combine, date_key
+from render import render_png, render_summary
+from zipgrade import parse_export
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GREEN = 80  # yashil chegara o'zgarmaydi
 DEFAULT_GROUPS = {"14": {"red": 59}, "17": {"red": 49}, "18": {"red": 49}}
-DEFAULT_SUBJECTS = ["Botanika", "Zoologiya"]
 RED_CHOICES = [49, 59, 60]
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s", level=logging.INFO)
@@ -30,7 +31,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("bot")
 
 HELP = (
-    "📄 ZipGrade’dan eksport qilingan CSV faylni yuboring — men guruh va sarlavhani so‘rayman va rasm chiqaraman.\n\n"
+    "📄 ZipGrade’dan eksport qilingan CSV faylni yuboring — rasmni o‘zim chiqaraman. Faylda bir nechta guruh bo‘lsa, qaysi biri kerakligini so‘rayman.\n\n"
     "Rasm chiqqandan keyin shunchaki yozing:\n"
     "• <code>Tursunov -3</code> — balldan ayirish\n"
     "• <code>Begzod +2</code> — ball qo‘shish\n"
@@ -39,10 +40,12 @@ HELP = (
     "• <code>+Baxtiyorova Marjona 0</code> — ro‘yxatga yangi o‘quvchi\n"
     "• <code>o‘chir Tursunov</code> — ro‘yxatdan olish\n"
     "• <code>qizil 49</code> — shu rasmdagi qizil chegarani o‘zgartirish\n"
-    "• <code>sarlavha Zoologiya: Hasharotlar</code>\n"
+    "• <code>sarlavha Зоология: Насекомые</code> — rasmga test mavzusini qo‘shish\n"
     "• <code>sana 18.12.2026</code>\n"
     "• <code>17-guruh</code> — bir nechta guruh bo‘lsa, boshqasiga o‘tish\n"
+    "• <code>o‘chir Tursunov</code>, <code>qizil 49</code>, <code>sarlavha …</code> umumiy jadvalda ham ishlaydi\n"
     "• <code>bekor</code> — oxirgi o‘zgarishni qaytarish\n\n"
+    "📊 /jamla — 2, 3 yoki undan ko‘p testni bitta umumiy jadvalga birlashtirish.\n"
     "Buyruqlar: /guruhlar — guruhlar va qizil chegaralar, /fayl — rasmni siqilmagan fayl qilib yuborish."
 )
 
@@ -74,22 +77,32 @@ def groups(ctx):
     return ctx.bot_data.setdefault("groups", copy.deepcopy(DEFAULT_GROUPS))
 
 
-def subjects(ctx):
-    return ctx.bot_data.setdefault("subjects", list(DEFAULT_SUBJECTS))
-
-
 def sort_key(g):
     return (0, int(g)) if g.isdigit() else (1, g)
 
 
 # ---------- rasm ----------
 
+def questions_ru(n):
+    if n % 10 == 1 and n % 100 != 11:
+        return f"{n} вопрос"
+    if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14):
+        return f"{n} вопроса"
+    return f"{n} вопросов"
+
+
 def make_png(st):
-    sub = f"{st['gid']}-guruh · test natijalari"
-    if st.get("date"):
-        sub += f" · {st['date']}"
-    sub += f" · {st['questions']} savol"
-    return render_png(st["students"], st["title"], sub, st["max"], st["red"], GREEN)
+    # rasm ichidagi barcha yozuvlar rus tilida; test nomi faqat «sarlavha …» yozilsa chiqadi
+    group = f"{st['gid']}-я группа"
+    parts = [st.get("topic"), st.get("date")]
+    if st.get("kind") == "sum":
+        k = len(st["tests"])
+        parts.append(f"{k} {'теста' if k < 5 else 'тестов'}")
+        sub = " · ".join(p for p in parts if p)
+        return render_summary(st["students"], st["tests"], group, "результаты тестов", sub, st["red"], GREEN)
+    parts.append(questions_ru(st["questions"]))
+    sub = " · ".join(p for p in parts if p)
+    return render_png(st["students"], group, "результаты теста", sub, st["max"], st["red"], GREEN)
 
 
 async def send_result(msg, st, caption=None):
@@ -141,7 +154,7 @@ async def cmd_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not st:
         await update.message.reply_text("Hali rasm yo‘q. Avval CSV yuboring.")
         return
-    name = f"{st['gid']}-guruh_{(st.get('date') or 'natija').replace('.', '-')}.png"
+    name = f"{st['gid']}-группа_{'сводная_' if st.get('kind') == 'sum' else ''}{(st.get('date') or 'результаты').replace('.', '-').replace(' ', '')}.png"
     await update.message.reply_document(document=make_png(st), filename=name)
 
 
@@ -164,12 +177,45 @@ async def on_document(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not found:
         await update.message.reply_text("Faylda o‘quvchilar topilmadi.")
         return
-    ctx.chat_data["queue"] = found
-    ctx.chat_data["prev"] = None
+    if sum_active(ctx):
+        await sum_add_file(update.message, ctx, found)
+        return
+    ctx.chat_data["queue"] = []
+    ctx.chat_data.pop("cur", None)
+    ctx.chat_data["found"] = found
     if len(found) > 1:
-        names = ", ".join(f"{g['class']} ({len(g['students'])})" for g in found)
-        await update.message.reply_text(f"Faylda {len(found)} ta guruh bor: {names}. Har birini alohida so‘rayman.")
-    await ask_group(update.message, ctx)
+        await ask_source(update.message, ctx)
+        return
+    ctx.chat_data["file_id"] = time.time_ns()
+    await pick_source(update.message, ctx, 0)
+
+
+def source_label(g):
+    return g["class"] or "Guruhsiz"
+
+
+async def ask_source(msg, ctx):
+    """Faylda bir nechta guruh bo'lsa: qaysi birini chiqarish kerakligini so'raydi."""
+    found = ctx.chat_data["found"]
+    # eski fayl tugmalari yangi faylga ta'sir qilmasligi uchun
+    fid = ctx.chat_data["file_id"] = time.time_ns()
+    ctx.chat_data["step"] = "pick_source"
+    order = sorted(range(len(found)), key=lambda i: sort_key(found[i]["number"] or "~"))
+    rows = [[Btn(f"{source_label(found[i])} · {len(found[i]['students'])} o‘quvchi", callback_data=f"src:{fid}:{i}")]
+            for i in order]
+    await msg.reply_text(f"📄 {found[0]['quiz']}\nFaylda {len(found)} ta guruh bor.\n\n"
+                         "Qaysi guruh natijasi kerak? Faqat o‘shani chiqaraman.\n"
+                         "(Keyin boshqasi kerak bo‘lsa, shu yerdagi tugmasini bosing.)", reply_markup=Kb(rows))
+
+
+async def pick_source(msg, ctx, i):
+    cur = copy.deepcopy(ctx.chat_data["found"][i])
+    ctx.chat_data["queue"] = [cur]
+    if cur["number"] in groups(ctx):  # guruh tanish — qayta so'ramaymiz
+        ctx.chat_data["cur"] = cur
+        await pick_group(msg, ctx, cur["number"])
+    else:
+        await ask_group(msg, ctx)
 
 
 async def ask_group(msg, ctx):
@@ -195,49 +241,39 @@ async def pick_group(msg, ctx, gid):
     if not cur:
         return
     cur["gid"] = gid
-    prev = ctx.chat_data.get("prev")
-    if prev:
-        ctx.chat_data["step"] = "same_title"
-        await msg.reply_text(f"Sarlavha oldingidek bo‘lsinmi?\n«{prev}»",
-                             reply_markup=Kb([[Btn("Ha", callback_data="st:y"), Btn("Boshqa", callback_data="st:n")]]))
-        return
-    await ask_title(msg, ctx)
+    await finish(msg, ctx, auto_title(cur["quiz"]))
 
 
-async def ask_title(msg, ctx):
-    cur = ctx.chat_data["cur"]
-    par = paragraphs(cur["quiz"])
-    opts = [f"{s}: {par}" for s in subjects(ctx)[:4]] + [par] if par else [cur["quiz"]]
-    opts = [o for i, o in enumerate(opts) if o and o not in opts[:i]]
-    ctx.chat_data["title_opts"] = opts
-    ctx.chat_data["step"] = "title"
-    rows = [[Btn(o, callback_data=f"t:{i}")] for i, o in enumerate(opts)]
-    await msg.reply_text("Rasm sarlavhasi qanday bo‘lsin? Tugmani bosing yoki o‘zingiz yozing "
-                         "(masalan: Zoologiya: Hasharotlar).", reply_markup=Kb(rows))
+def auto_title(quiz):
+    """'14. Виноградные, астровые (§53-55)' -> 'Виноградные, астровые (§53–55)'."""
+    t = re.sub(r"^\s*\d+\s*[.)]\s*", "", quiz or "")
+    t = re.sub(r"\s*\(\s*сертификат\s*\)", "", t, flags=re.I)
+    t = re.sub(r"(\d)\s*-\s*(\d)", r"\1–\2", t)
+    return " ".join(t.split()) or "Результаты теста"
 
 
-async def set_title(msg, ctx, title):
-    title = title.strip()[:80]
-    if ":" in title:
-        subj = title.split(":", 1)[0].strip()
-        if subj and not subj.startswith("§"):
-            lst = subjects(ctx)
-            if subj in lst:
-                lst.remove(subj)
-            lst.insert(0, subj)
-            del lst[8:]
-    ctx.chat_data["prev"] = title
-    await finish(msg, ctx, title)
+def new_state(ctx, cur, gid, title):
+    return {
+        "gid": gid, "title": title, "date": cur["date"], "questions": cur["questions"],
+        "max": cur["max"] or cur["questions"], "red": groups(ctx)[gid]["red"],
+        "students": cur["students"], "undo": [], "hkey": (gid, cur["quiz"], cur["date"]),
+    }
+
+
+def remember(ctx, st):
+    """Umumiy jadval uchun testni (tuzatishlari bilan) eslab qoladi."""
+    h = ctx.chat_data.setdefault("history", {})
+    h.pop(st["hkey"], None)
+    h[st["hkey"]] = st
+    while len(h) > 60:
+        h.pop(next(iter(h)))
 
 
 async def finish(msg, ctx, title):
     cur = ctx.chat_data["cur"]
     gid = cur["gid"]
-    st = {
-        "gid": gid, "title": title, "date": cur["date"], "questions": cur["questions"],
-        "max": cur["max"] or cur["questions"], "red": groups(ctx)[gid]["red"],
-        "students": cur["students"], "undo": [],
-    }
+    st = new_state(ctx, cur, gid, title)
+    remember(ctx, st)
     ctx.chat_data.setdefault("results", {})[gid] = st
     ctx.chat_data["active"] = gid
     ctx.chat_data["step"] = None
@@ -251,7 +287,171 @@ async def finish(msg, ctx, title):
     elif not ctx.chat_data.get("hinted"):
         ctx.chat_data["hinted"] = True
         await msg.reply_html("Tuzatish uchun shunchaki yozing, masalan <code>Tursunov -3</code>, "
-                             "<code>Murodjon tepaga</code> yoki <code>qizil 49</code>. Barcha buyruqlar: /yordam")
+                             "<code>Murodjon tepaga</code>, <code>qizil 49</code> yoki "
+                             "<code>sarlavha Зоология: Насекомые</code>. Barcha buyruqlar: /yordam")
+
+
+# ---------- umumiy jadval (/jamla) ----------
+
+SUM_TTL = 3600  # bir soat tegilmasa, yig'ish rejimi o'zi yopiladi
+
+
+def sum_active(ctx):
+    s = ctx.chat_data.get("sum")
+    if s and time.time() - s["t"] > SUM_TTL:
+        ctx.chat_data.pop("sum", None)
+        s = None
+    return s
+
+
+def sum_tests(ctx, gid):
+    h = ctx.chat_data.get("history", {})
+    return sorted((k for k in h if k[0] == gid), key=lambda k: date_key(h[k].get("date")))
+
+
+async def cmd_sum(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return
+    ctx.chat_data["step"] = None
+    ctx.chat_data.pop("cur", None)
+    # har safar bo'sh boshlanadi: faqat shu yerda yuborilgan (yoki belgilangan) testlar kiradi
+    ctx.chat_data["sum"] = {"t": time.time(), "id": time.time_ns() % 10**9, "gid": None, "sel": [], "zero": True}
+    await sum_panel(update.message, ctx)
+
+
+async def sum_add_file(msg, ctx, found):
+    s = sum_active(ctx)
+    h = ctx.chat_data.setdefault("history", {})
+    notes, gids = [], []
+    for cur in found:
+        gid = cur["number"] or (s["gid"] if len(found) == 1 else None)
+        if not gid:
+            notes.append(f"⚠️ «{auto_title(cur['quiz'])}» faylida guruh raqami yo‘q ({len(cur['students'])} o‘quvchi), qo‘shilmadi. "
+                         "Avval guruhni tanlang, keyin faylni qayta yuboring.")
+            continue
+        if gid not in groups(ctx):
+            groups(ctx)[gid] = {"red": 59}
+            notes.append(f"➕ {gid}-guruh ro‘yxatga qo‘shildi, qizil: 59% va past (/guruhlar orqali o‘zgartirasiz).")
+        st = new_state(ctx, cur, gid, auto_title(cur["quiz"]))
+        if st["hkey"] not in h:  # oldin tuzatilgan bo'lsa, tuzatilgani qoladi
+            remember(ctx, st)
+        elif h[st["hkey"]]["undo"]:
+            notes.append(f"ℹ️ «{st['title']}» ({gid}-guruh): siz tuzatgan ballar olindi.")
+        if st["hkey"] not in s["sel"]:
+            s["sel"].append(st["hkey"])
+        gids.append(gid)
+    if s["gid"] is None and len(set(gids)) == 1:
+        s["gid"] = gids[0]
+    elif s["gid"] and gids and s["gid"] not in gids:
+        notes.append(f"⚠️ Bu fayl {', '.join(gids)}-guruhniki, hozir esa {s['gid']}-guruh jadvali yig‘ilyapti.")
+    s["t"] = time.time()
+    await sum_panel(msg, ctx, notes)
+
+
+def sum_view(ctx, notes=()):
+    s = ctx.chat_data["sum"]
+    h = ctx.chat_data.get("history", {})
+    have = sorted({k[0] for k in h}, key=sort_key)
+    cb = f"s:{s['id']}:"
+    lines, rows = list(notes), []
+    if lines:
+        lines.append("")
+    if s["gid"]:
+        keys = sum_tests(ctx, s["gid"])
+        n = sum(k in s["sel"] for k in keys)
+        lines.append(f"📊 Umumiy jadval · {s['gid']}-guruh · {n} ta test belgilangan")
+        lines.append("Yana CSV yuborishingiz mumkin. Hammasi tayyor bo‘lsa, «Jadvalni chiqarish»ni bosing."
+                     if n >= 2 else "Kamida 2 ta test kerak. CSV fayllarni yuboring.")
+        for i, k in enumerate(keys):
+            t = h[k]
+            label = ("✅ " if k in s["sel"] else "▫️ ") + (f"{t['date']} · " if t.get("date") else "") + t["title"]
+            rows.append([Btn(label[:60], callback_data=f"{cb}t{i}")])
+        if n >= 2:
+            rows.append([Btn("Yozmagan testi: 0 ball" if s["zero"] else "Yozmagan testi: foizga kirmaydi",
+                             callback_data=cb + "z")])
+            rows.append([Btn(f"📊 Jadvalni chiqarish ({n})", callback_data=cb + "ok")])
+        others = [g for g in have if g != s["gid"]]
+    else:
+        lines.append("📊 Umumiy jadval")
+        lines.append("Qaysi guruh uchun? (Yoki yana CSV yuboring.)" if have else
+                     "Birlashtiriladigan testlarning CSV fayllarini yuboring (2, 3 yoki undan ko‘p, birdaniga ham bo‘ladi).")
+        others = have
+    btns = [Btn(f"{g}-guruh", callback_data=f"{cb}g{g}") for g in others]
+    rows += [btns[i:i + 3] for i in range(0, len(btns), 3)]
+    rows.append([Btn("✖️ Bekor qilish", callback_data=cb + "x")])
+    return "\n".join(lines), Kb(rows)
+
+
+async def sum_panel(msg, ctx, notes=()):
+    s = ctx.chat_data["sum"]
+    text, kb = sum_view(ctx, notes)
+    old = s.pop("panel", None)
+    sent = await msg.reply_text(text, reply_markup=kb)
+    if sent is not None:
+        s["panel"] = sent.message_id
+    if old:  # bir nechta fayl birdaniga kelganda eski panel qolib ketmasin
+        try:
+            await ctx.bot.delete_message(msg.chat_id, old)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def sum_button(q, ctx, val):
+    msg = q.message
+    sid, _, act = val.partition(":")
+    s = sum_active(ctx)
+    if not s or sid != str(s["id"]):
+        await q.edit_message_reply_markup(None)
+        await msg.reply_text("Bu oyna eskirgan. Qaytadan /jamla ni bosing.")
+        return
+    s["t"] = time.time()
+    if act == "x":
+        ctx.chat_data.pop("sum", None)
+        await q.edit_message_text("Umumiy jadval bekor qilindi.")
+        return
+    if act == "ok":
+        await sum_finish(msg, ctx, q)
+        return
+    if act == "z":
+        s["zero"] = not s["zero"]
+    elif act.startswith("g"):
+        s["gid"] = act[1:]
+    elif act.startswith("t"):
+        keys = sum_tests(ctx, s["gid"])
+        i = int(act[1:])
+        if i < len(keys):
+            (s["sel"].remove if keys[i] in s["sel"] else s["sel"].append)(keys[i])
+    text, kb = sum_view(ctx)
+    await q.edit_message_text(text, reply_markup=kb)
+
+
+async def sum_finish(msg, ctx, q=None):
+    s = ctx.chat_data["sum"]
+    h = ctx.chat_data.get("history", {})
+    gid = s["gid"]
+    keys = [k for k in sum_tests(ctx, gid) if k in s["sel"]] if gid else []
+    if len(keys) < 2:
+        await msg.reply_text("Kamida 2 ta test kerak. Yana CSV yuboring.")
+        return
+    tests, students = combine([h[k] for k in keys], s["zero"])
+    dates = [t["date"] for t in tests if t.get("date")]
+    st = {
+        "kind": "sum", "gid": gid, "title": "", "tests": tests, "students": students,
+        "date": "" if not dates else dates[0] if dates[0] == dates[-1] else f"{dates[0]} – {dates[-1]}",
+        "max": 100, "red": groups(ctx).get(gid, {"red": 59})["red"], "undo": [],
+    }
+    ctx.chat_data.setdefault("results", {})["sum"] = st
+    ctx.chat_data["active"] = "sum"
+    ctx.chat_data.pop("sum", None)
+    if q:
+        await q.edit_message_reply_markup(None)
+    await send_result(msg, st, caption=f"📊 {gid}-guruh · {len(tests)} ta test · qizil: {st['red']}% va past")
+    miss = [p["name"] for p in students if None in p["cells"]]
+    if miss:
+        shown = "\n".join(f"• {n}" for n in miss[:30])
+        await msg.reply_text(f"ℹ️ {len(miss)} o‘quvchi hamma testni yozmagan "
+                             f"({'yozmagan testi 0 ball hisoblandi' if s['zero'] else 'foizi faqat yozgan testlaridan olindi'}):\n{shown}\n\n"
+                             "Bitta o‘quvchi ikki marta chiqqan bo‘lsa, ZipGrade’da ismi har xil yozilgan.")
 
 
 # ---------- guruh qo'shish / o'zgartirish ----------
@@ -294,24 +494,23 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     kind, _, val = data.partition(":")
     step = ctx.chat_data.get("step")
 
-    if kind == "g":
+    if kind == "s":
+        await sum_button(q, ctx, val)
+    elif kind == "src":
+        fid, _, i = val.partition(":")
+        found = ctx.chat_data.get("found") or []
+        if fid == str(ctx.chat_data.get("file_id")) and i.isdigit() and int(i) < len(found):
+            await msg.reply_text(f"✅ {source_label(found[int(i)])}")
+            await pick_source(msg, ctx, int(i))
+        else:
+            await msg.reply_text("Bu fayl eskirgan. CSV faylni qayta yuboring.")
+    elif kind == "g":
         if val == "new":
             await ask_new_group(msg, ctx)
         elif step == "pick_group" and val in groups(ctx):
             await q.edit_message_reply_markup(None)
             await msg.reply_text(f"✅ {val}-guruh")
             await pick_group(msg, ctx, val)
-    elif kind == "st" and step == "same_title":
-        await q.edit_message_reply_markup(None)
-        if val == "y":
-            await finish(msg, ctx, ctx.chat_data["prev"])
-        else:
-            await ask_title(msg, ctx)
-    elif kind == "t" and step == "title":
-        opts = ctx.chat_data.get("title_opts", [])
-        if val.isdigit() and int(val) < len(opts):
-            await q.edit_message_reply_markup(None)
-            await set_title(msg, ctx, opts[int(val)])
     elif kind == "r" and step in ("new_group_red", "edit_group_red"):
         await q.edit_message_reply_markup(None)
         await save_red(msg, ctx, int(val))
@@ -363,6 +562,14 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         await save_red(msg, ctx, int(m.group(1)))
         return
+    if step == "pick_source":
+        m = re.fullmatch(r"(\d{1,4})(?:\s*-?\s*guruh)?", text, re.I)
+        hits = [i for i, g in enumerate(ctx.chat_data["found"]) if m and g["number"] == m.group(1)]
+        if len(hits) == 1:
+            await pick_source(msg, ctx, hits[0])
+        else:
+            await msg.reply_text("Yuqoridagi tugmalardan guruhni tanlang.")
+        return
     if step == "pick_group":
         m = re.fullmatch(r"(\d{1,4})(?:\s*-?\s*guruh)?", text, re.I)
         if m and m.group(1) in groups(ctx):
@@ -372,11 +579,16 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         else:
             await msg.reply_text("Tugmalardan guruhni tanlang yoki raqamini yozing.")
         return
-    if step == "title":
-        await set_title(msg, ctx, text)
+
+    if text.lower().lstrip("/") in ("jamla", "umumiy", "umumiy jadval"):
+        await cmd_sum(update, ctx)
         return
-    if step == "same_title":
-        await set_title(msg, ctx, text)
+    if sum_active(ctx):
+        if text.lower() in ("tayyor", "bo'ldi", "bo‘ldi"):
+            await sum_finish(msg, ctx)
+        else:
+            await msg.reply_text("Hozir umumiy jadval yig‘ilyapti: CSV yuboring yoki tugmalardan birini bosing. "
+                                 "Chiqish uchun «Bekor qilish».")
         return
 
     # --- tayyor rasmni tuzatish ---
@@ -405,10 +617,17 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         prev = st["undo"].pop()
         prev["undo"] = st["undo"]
-        results[st["gid"]] = prev
+        results[ctx.chat_data["active"]] = prev
+        if prev.get("hkey") in ctx.chat_data.get("history", {}):
+            ctx.chat_data["history"][prev["hkey"]] = prev
         await send_result(msg, prev, caption="↩️ Oxirgi o‘zgarish bekor qilindi")
         return
 
+    if st.get("kind") == "sum" and cmd[0] in ("delta", "set", "add"):
+        await msg.reply_html("Umumiy jadvaldagi ballar testlardan olinadi, bu yerda ball o‘zgarmaydi. "
+                             "Avval o‘sha testning CSV faylini oddiy holatda yuborib tuzating, keyin /jamla ni qaytadan bosing: "
+                             "tuzatilgan ballar o‘zi olinadi.")
+        return
     target = st
     snapshot = {k: copy.deepcopy(v) for k, v in st.items() if k != "undo"}
     try:
@@ -418,7 +637,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         other = None
         if cmd[0] in ("delta", "set", "move", "remove") and "topilmadi" in str(e):
             for g, s2 in results.items():
-                if g != st["gid"] and len(edits.find(s2["students"], cmd[1])) == 1:
+                if s2 is not st and s2.get("kind") != "sum" and len(edits.find(s2["students"], cmd[1])) == 1:
                     other = s2
                     break
         if not other:
@@ -428,6 +647,8 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         snapshot = {k: copy.deepcopy(v) for k, v in other.items() if k != "undo"}
         note = edits.apply(cmd, other)
         ctx.chat_data["active"] = other["gid"]
+    if cmd[0] == "title":
+        target["topic"] = target["title"]  # endi rasmda ham ko'rinadi
     target["undo"].append(snapshot)
     del target["undo"][:-20]
     await send_result(msg, target, caption=f"✏️ {note} · {target['gid']}-guruh")
@@ -450,6 +671,7 @@ def build_app(proxy=None):
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler(["yordam", "help"], cmd_help))
     app.add_handler(CommandHandler("guruhlar", cmd_groups))
+    app.add_handler(CommandHandler(["jamla", "umumiy"], cmd_sum))
     app.add_handler(CommandHandler("fayl", cmd_file))
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(CallbackQueryHandler(on_button))
