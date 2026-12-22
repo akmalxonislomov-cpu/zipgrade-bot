@@ -541,7 +541,15 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     msg = update.message
     text = msg.text.strip()
+    if text.startswith("/"):  # /bekor, /rasm
+        text = text[1:].split("@")[0].strip()
     step = ctx.chat_data.get("step")
+    if text.lower() == "bekor" and (step or sum_active(ctx)):
+        ctx.chat_data["step"] = None
+        ctx.chat_data.pop("cur", None)
+        ctx.chat_data.pop("sum", None)
+        await msg.reply_text("Bekor qilindi.")
+        return
 
     if step == "new_group_number":
         m = re.fullmatch(r"(\d{1,4})(?:\s*-?\s*guruh)?", text, re.I)
@@ -661,6 +669,24 @@ async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
     log.error("Xato", exc_info=ctx.error)
 
 
+# Telegram'dagi «Menu» tugmasida chiqadigan buyruqlar
+MENU = [
+    ("jamla", "📊 Bir nechta testni bitta jadvalga jamlash"),
+    ("bekor", "↩️ Oxirgi o‘zgarishni qaytarish"),
+    ("rasm", "🖼 Oxirgi rasmni qayta yuborish"),
+    ("fayl", "📎 Rasmni sifatli fayl qilib yuborish"),
+    ("guruhlar", "👥 Guruhlar va qizil chegaralar"),
+    ("yordam", "❓ Barcha buyruqlar va misollar"),
+]
+
+
+async def set_menu(app):
+    try:
+        await app.bot.set_my_commands(MENU)
+    except Exception:  # noqa: BLE001
+        log.exception("Menyu o'rnatilmadi")
+
+
 def build_app(proxy=None):
     """Bot ilovasini yig'adi (noutbuk ham, PythonAnywhere ham shuni ishlatadi)."""
     token = CFG.get("BOT_TOKEN")
@@ -676,6 +702,7 @@ def build_app(proxy=None):
     app.add_handler(CommandHandler("guruhlar", cmd_groups))
     app.add_handler(CommandHandler(["jamla", "umumiy"], cmd_sum))
     app.add_handler(CommandHandler("fayl", cmd_file))
+    app.add_handler(CommandHandler(["bekor", "rasm"], on_text))
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
